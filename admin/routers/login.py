@@ -170,7 +170,15 @@ def _verify_and_store(sess, code: str, db: Session, account_id: Optional[int] = 
         from admin import oneid_jar
         jar_uid = (result.get("meta") or {}).get("uid") \
             or wb_login.credential_uid(result.get("credential") or "")
-        n_cookies = oneid_jar.save(db, str(jar_uid or ""), sess.client)
+        # 新版 auth-v2 signin 登录不落 Keycloak console 会话 cookie，抓到的 jar
+        # 对旧链重登没用；只有旧链（cookie 里带 KEYCLOAK_SESSION/IDENTITY）才值得存，
+        # 否则会用一个残缺 jar 覆盖掉该号已有的可用 jar。
+        names = {c.name for c in sess.client.cookies.jar}
+        if not ({"KEYCLOAK_SESSION", "KEYCLOAK_IDENTITY"} & names):
+            _logger.info("wb_login: 本次登录无 Keycloak console 会话，跳过 jar 捕获 uid=%s", jar_uid)
+            n_cookies = 0
+        else:
+            n_cookies = oneid_jar.save(db, str(jar_uid or ""), sess.client)
         if n_cookies:
             _logger.info("wb_login: 已捕获 OneID jar uid=%s cookies=%d", jar_uid, n_cookies)
     except Exception:
