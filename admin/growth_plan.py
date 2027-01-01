@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.exc import IntegrityError
 
+from admin import maintenance
 from admin.backend import AccountSession
 from admin.models import Account, SystemSetting
 
@@ -337,6 +338,28 @@ def run_growth_plan(db, *, budget_seconds=180, progress=None, now=None, lease=No
         for account in accounts:
             if time.monotonic() >= deadline:
                 break
+            if maintenance.login_required(account):
+                # 登录态已确证失效：跳过全部上游请求（死凭据每小时只会换来一个 401）。
+                # 仍然落一条巡检记录（ok=0 + skipped 标记），「巡检连败告警」照旧能
+                # 在 3 次后触发，面板也能看到是「跳过」而不是「网络失败」。
+                from admin.growth_center import record_result
+
+                result = {
+                    "ok": False, "credit": 0, "skipped": "login_required",
+                    "steps": [{"step": "巡检", "ok": False,
+                               "message": "登录态已失效，已跳过上游请求，需重新登录"}],
+                    "reason": "登录态已失效，已跳过上游请求；重新登录后自动恢复",
+                }
+                detail.append({"account_id": account.id,
+                               "account": _account_label(account), **result})
+                record_result(db, account.id, result)
+                remaining.remove(account.id)
+                _write(db, _CURSOR_KEY, {"id": account.id, "remaining": remaining})
+                if progress:
+                    progress({"task": "run_growth_plan", "ok": True, "running": True,
+                              "summary": f"成长计划执行中 {len(detail)}/{len(accounts)}",
+                              "detail": detail})
+                continue
             identity = hashlib.sha256(str(account.uid or f"account:{account.id}").encode()).hexdigest()[:32]
             key = "growth_plan:account:" + identity
             state = _read(db, key)
