@@ -1621,18 +1621,42 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
                         changed = auth_db.query(Account).filter(
                             Account.id == acc.id, Account.auth_json == original).update(
                                 {Account.auth_json: updated}, synchronize_session=False)
-                        auth_db.commit()
-                        if not changed:
-                            # Another process/import won; prepare from its current
-                            # credential instead of overwriting the newer login.
-                            sess.close()
-                            sess = None
-                            continue
+                        if changed:
+                            auth_db.commit()
+                        else:
+                            # 写不进去有两种可能：别的进程先换了一份凭证，或者
+                            # 刷新守卫（admin.credential_refresh）已经在刷新成功
+                            # 的那一刻用 CAS 把同一份新凭证落库了 —— 后者核对值
+                            # 相同就直接采纳，别空转重试。
+                            auth_db.rollback()
+                            current = (auth_db.query(Account.auth_json)
+                                       .filter(Account.id == acc.id).scalar())
+                            try:
+                                same = bool(current) and json.loads(current) == json.loads(updated)
+                            except (TypeError, ValueError):
+                                same = False
+                            if not same:
+                                # Another process/import won; prepare from its current
+                                # credential instead of overwriting the newer login.
+                                sess.close()
+                                sess = None
+                                continue
                     sess._gateway_auth_persisted = True
                     return sess
                 raise RuntimeError('账号凭据正在更新，请稍后重试')
     except Exception as e:
         msg = str(e)
+        from admin import credential_refresh as _credential_refresh
+
+        if isinstance(e, _credential_refresh.RefreshBlocked):
+            # 未决防重放拦住的刷新：没有上游判词，不罚号也不进冷却（否则会把一个
+            # 「只是暂时不让自己重放」的号打成不可用）。选号层会自然换别的号。
+            _logger.warning("账号 %s 刷新被未决保护拦住：%s", getattr(acc, "id", "?"), msg)
+            try:
+                sess.close()
+            except Exception:
+                pass
+            return None
         kind = _classify_error(0, msg)
         # A token-refresh network failure is not evidence of invalid credentials.
         # Keep transport failures out of the session-dead disable counter.

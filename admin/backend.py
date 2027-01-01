@@ -25,6 +25,11 @@ if _ROOT not in sys.path:
 
 from wb_install import WB  # noqa: E402  安装位置 / 版本号 / 风控配置自动发现
 from admin import client_profile as cprofile  # noqa: E402  客户端参数档案（可后台配置/同步）
+from admin import credential_refresh as _credential_refresh  # noqa: E402  刷新守卫
+
+# 挂上刷新守卫：凭证轮换后由守卫自己 CAS 落库（不指望调用方回写），并对同一枚
+# refreshToken 做单飞/宽限/未决防重放。见 admin/credential_refresh.py。
+_credential_refresh.install()
 
 # ---------------------------------------------------------------------------
 # Ardot 画布（create_canvas）—— 真实 id 的解析口径

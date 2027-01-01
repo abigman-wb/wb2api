@@ -222,6 +222,10 @@ class CredentialError(RuntimeError):
 class CredentialManager:
     """从 auth 文件读取凭据；token 临近过期时自动刷新并回写。"""
 
+    #: 可选的刷新守卫（``admin.credential_refresh.install()`` 挂上）。None = 裸行为。
+    #: 契约见 admin/credential_refresh.py：before/after_success/after_failure。
+    refresh_guard = None
+
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
@@ -312,9 +316,33 @@ class CredentialManager:
     )
 
     def _refresh(self):
-        """调后端刷新 token，写回 auth 文件与缓存。"""
+        """调后端刷新 token，写回 auth 文件与缓存。
+
+        刷新受 ``refresh_guard``（admin.credential_refresh）保护：未决防重放 / 同枚
+        RT 单飞与 60s 宽限 / 轮换后立刻 CAS 落库。守卫为 None 时与裸行为完全一致。
+        """
         s = self._session()
         auth = self._validate_auth(s)
+        guard = type(self).refresh_guard
+        if guard is not None:
+            reused = guard.before(self, s, auth)
+            if reused is not None:
+                # 别人（或 60s 内的自己）已经换过这一枚 RT，直接采用它的结果，
+                # 不再向上游花第二枚 —— 重放已消费的 RT 会让整条链被吊销。
+                self._validate_auth(reused)
+                self._cached = reused
+                return
+        try:
+            self._refresh_request(s, auth)
+        except Exception as exc:                               # noqa: BLE001
+            if guard is not None:
+                guard.after_failure(self, s, exc)
+            raise
+        if guard is not None:
+            guard.after_success(self, s)
+
+    def _refresh_request(self, s: dict, auth: dict):
+        """真的向上游要一枚新令牌，并写回缓存/文件。异常即刷新失败。"""
         headers = self._build_headers_from(auth, s.get("account") or {})
         headers["X-Refresh-Token"] = auth.get("refreshToken", "")
         headers["X-Auth-Refresh-Source"] = "plugin"
