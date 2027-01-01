@@ -566,13 +566,19 @@ def run_growth_tasks() -> dict:
         except Exception:
             pass  # 刷新失败不阻断执行（可能只是网络抖动，用旧缓存继续）
 
-        accounts = (db.query(Account)
-                    .filter(Account.status == "active")
-                    .order_by(Account.id.asc()).all())
+        active_accounts = (db.query(Account)
+                           .filter(Account.status == "active")
+                           .order_by(Account.id.asc()).all())
+        skipped_login = [a.id for a in active_accounts
+                         if maintenance.login_required(a)]
+        accounts = [a for a in active_accounts if a.id not in set(skipped_login)]
         ids = [a.id for a in accounts]
         if not ids:
             return {"task": "run_growth_tasks", "ok": True, "accounts": 0,
-                    "msg": "没有可用账号"}
+                    "skipped_login": skipped_login,
+                    "msg": "没有可用账号"
+                           + (f"（{len(skipped_login)} 个登录态失效已跳过）"
+                              if skipped_login else "")}
 
         run_res = growth_router.run_accounts(
             ids, None, db,
@@ -622,6 +628,7 @@ def run_growth_tasks() -> dict:
         "task": "run_growth_tasks",
         "ok": True,
         "accounts": len(ids),
+        "skipped_login": skipped_login,
         "tasks_done": fired,
         "credit": credit,
         "energy": energy,
@@ -630,6 +637,8 @@ def run_growth_tasks() -> dict:
         "detail": detail,
     }
     result["summary"] = _growth_summary(result)
+    if skipped_login:
+        result["summary"] += f"；{len(skipped_login)} 个登录态失效已跳过"
     return result
 
 
@@ -721,6 +730,7 @@ def run_daily_checkin(db, schedule: "Schedule | None" = None) -> dict:
                 "msg": "没有可用账号"}
 
     claimed = skipped_already = failed = 0
+    skipped_login = 0
     total_credit = 0
     ended = False
     errors: list[str] = []          # 保留旧字段，兼容既有调用方
@@ -728,6 +738,13 @@ def run_daily_checkin(db, schedule: "Schedule | None" = None) -> dict:
 
     for a in accounts:
         label = _account_label(a)
+        if maintenance.login_required(a):
+            # 已确证登录态失效：不再拿死凭据打上游（每天只是白换一个 401）。
+            skipped_login += 1
+            detail.append({"account_id": a.id, "account": label, "ok": True,
+                           "status": "skipped_login", "credit": 0,
+                           "reason": "登录态已失效，已跳过上游请求，需重新登录"})
+            continue
         try:
             with AccountSession(a.auth_json) as sess:
                 st = sess.get_checkin_status()
@@ -798,6 +815,7 @@ def run_daily_checkin(db, schedule: "Schedule | None" = None) -> dict:
         "total": len(accounts),
         "claimed": claimed,
         "skipped_already": skipped_already,
+        "skipped_login": skipped_login,
         "failed": failed,
         "credit": total_credit,
         "activity_ended": ended,
@@ -822,6 +840,9 @@ def _checkin_summary(r: dict) -> str:
     already = r.get("skipped_already") or 0
     if already:
         parts.append(f"{already} 个今日已领过")
+    skipped_login = r.get("skipped_login") or 0
+    if skipped_login:
+        parts.append(f"{skipped_login} 个登录态失效已跳过")
     failed = r.get("failed") or 0
     if failed:
         # 带上具体是哪个号、什么原因 —— 这才是用户要的信息

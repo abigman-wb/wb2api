@@ -29,6 +29,17 @@ def _reason(account):
     return None
 
 
+def login_required(account) -> bool:
+    """登录态是否已被确证失效（选号与定时任务共用的口径）。
+
+    定时任务（签到 / 成长计划 / 成长任务）据此**跳过上游请求**：拿死凭据
+    每小时打一次 401 只会制造噪音，还会污染风控观测。重新登录后
+    `last_err_at` 早于新一次成功调用，判定自动恢复。
+    """
+    from admin.routers.proxy import _looks_login_dead
+    return _looks_login_dead(account, datetime.utcnow())
+
+
 _SKIP_REASON_TEXT = {
     'waf': '网关出口正在执行本地 WAF 保护',
     'inactive': '账号已停用',
